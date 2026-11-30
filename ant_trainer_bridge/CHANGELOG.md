@@ -1,3 +1,10 @@
+## 0.3.9 (candidate)
+
+- Optional continuous receive-only ANT+ discovery and raw packet fan-out; separate per-device power, cadence, HR and available metadata.
+- Preserve configured trainer and HR dashboard sources in scan mode.
+- Republish MQTT availability/discovery on reconnection and refresh the availability heartbeat.
+- Hardware validation on HA Green / ANTUSB-m required before release.
+
 # Changelog
 
 ## 0.3.8
