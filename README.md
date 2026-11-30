@@ -162,3 +162,9 @@ It includes live power, HR, cadence, trainer resistance, smoothed power, session
 ## License
 
 MIT
+
+## Optional continuous device capture (0.3.9 candidate)
+
+Set `simulation: false` and `capture_all: true` after a tested upgrade. The app replaces its two dedicated ANT channels with one receive-only scan channel; do not switch during a workout. MyWhoosh remains the sole trainer controller. The configured trainer and HR IDs still select the original cockpit metrics; pedal power never overwrites trainer power.
+
+All received extended ANT+ packets are published without retention to `home/trainer/devices/<profile>_<device-number>_<transmission-type>/raw` as timestamped JSON. Each discovered device (up to 128 per process) gets an independent HA MQTT device with available decoded fields; currently standard Bicycle Power, FE-C, HR and common identification pages are decoded. Other profiles and cycling-dynamics pages remain available in raw packets, not interpreted or automatically archived. Device metrics expire when broadcasts stop. A separate receiver or restart is required to change scan modes. Hardware validation is required; leave capture disabled until validated.

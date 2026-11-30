@@ -84,6 +84,7 @@ SIMULATION_STEPS = [
 def load_options():
     defaults = {
         "simulation": True,
+        "capture_all": False,
         "mqtt_base_topic": "home/trainer",
         "ant_device_id": 0,
         "hr_device_id": 0,
@@ -140,12 +141,191 @@ def resolve_mqtt(options):
     }
 
 
+
+# Continuous RX scan mode sees all ANT+ profiles without allocating a
+# dedicated ANT channel per device. Keep discovery separate from the
+# configured primary trainer/HR streams used by existing dashboards.
+SCAN_PROFILES = {11: "Bicycle power", 17: "Fitness equipment", 120: "Heart rate",
+                 121: "Speed and cadence", 122: "Cadence", 123: "Speed",
+                 124: "Stride speed", 40: "Radar", 34: "Shifting"}
+SCAN_METRICS = {
+    "power": ("Power", "W", "power"),
+    "cadence": ("Cadence", "rpm", None),
+    "right_balance": ("Right power balance", "%", None),
+    "resistance": ("Resistance", "%", None),
+    "speed": ("Speed", "km/h", "speed"),
+    "heart_rate": ("Heart rate", "bpm", None),
+    "battery": ("Battery", "%", "battery"),
+    "packets": ("Received packets", None, None),
+    "manufacturer_id": ("Manufacturer ID", None, None),
+    "model_number": ("Model number", None, None),
+    "serial_number": ("Serial number", None, None),
+}
+
+
+def scan_fields(profile, data):
+    """Decode only known broadcast fields; unknown pages remain raw."""
+    page = data[0]
+    fields = {}
+    if profile == 11 and page == 0x10:
+        power = data[6] | (data[7] << 8)
+        if power != 0xFFFF:
+            fields["power"] = power
+        if data[3] != 0xFF:
+            fields["cadence"] = data[3]
+        if data[2] & 0x80 and (data[2] & 0x7F) <= 100:
+            fields["right_balance"] = data[2] & 0x7F
+    elif profile == 17:
+        if page == 0x19:
+            power = data[5] | ((data[6] & 0x0F) << 8)
+            if power != 0xFFF:
+                fields["power"] = power
+            if data[2] != 0xFF:
+                fields["cadence"] = data[2]
+        elif page == 0x10:
+            speed = data[4] | (data[5] << 8)
+            if speed != 0xFFFF:
+                fields["speed"] = round(speed * 0.0036, 1)
+        elif page == 0x11 and data[6] <= 200:
+            fields["resistance"] = data[6] / 2
+    elif profile == 120 and (page & 0x7F) <= 7:
+        if 20 <= data[7] <= 250:
+            fields["heart_rate"] = data[7]
+        if (page & 0x7F) == 7 and data[1] <= 100:
+            fields["battery"] = data[1]
+    if page == 80:
+        manufacturer = data[4] | (data[5] << 8)
+        model = data[6] | (data[7] << 8)
+        if manufacturer != 0xFFFF:
+            fields["manufacturer_id"] = manufacturer
+        if model != 0xFFFF:
+            fields["model_number"] = model
+    elif page == 81:
+        serial = int.from_bytes(bytes(data[4:8]), "little")
+        if serial != 0xFFFFFFFF:
+            fields["serial_number"] = serial
+    return fields
+
+
+class ScanCapture:
+    """Publish every received extended packet and independent device states."""
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.lock = threading.Lock()
+        self.devices = {}
+        self.primary_trainer = int(bridge.o["ant_device_id"])
+        self.primary_hr = int(bridge.o["hr_device_id"])
+        self.stale = max(1, int(bridge.o["packet_stale_seconds"]))
+
+    def _prefix(self, key):
+        return f"{self.bridge.base}/devices/{key}"
+
+    def _discover(self, key, info, fields):
+        prefix = self._prefix(key)
+        identity = f"ant_trainer_bridge_scan_{key}"
+        for metric in fields:
+            name, unit, device_class = SCAN_METRICS[metric]
+            config = {
+                "name": name,
+                "unique_id": f"{identity}_{metric}",
+                "state_topic": f"{prefix}/state",
+                "value_template": "{{ value_json." + metric + " | default(none) }}",
+                "availability_topic": f"{self.bridge.base}/availability",
+                "expire_after": max(10, self.stale * 2),
+                "device": {"identifiers": [identity],
+                           "name": f"ANT+ {info['profile_name']} {info['device_id']} ({info['transmission_type']})",
+                           "manufacturer": "ANT+", "via_device": "ant_trainer_bridge"},
+            }
+            if unit:
+                config["unit_of_measurement"] = unit
+                config["state_class"] = "measurement"
+            if device_class:
+                config["device_class"] = device_class
+            if not unit:
+                config["entity_category"] = "diagnostic"
+            self.bridge.mqtt.publish(
+                f"homeassistant/sensor/{identity}/{metric}/config",
+                json.dumps(config), retain=True)
+
+    def republish_discovery(self):
+        with self.lock:
+            for key, info in self.devices.items():
+                self._discover(key, info, info["values"])
+
+    def on_packet(self, data):
+        # Extended channel-ID flag and four identity bytes are mandatory.
+        if len(data) < 13 or not (data[8] & 0x80):
+            return
+        number = data[9] | (data[10] << 8)
+        profile = data[11] & 0x7F
+        trans = data[12]
+        key = f"{profile}_{number}_{trans}"
+        now = time.monotonic()
+        fields = scan_fields(profile, data[:8])
+        raw = {"device_id": number, "device_type": profile,
+               "transmission_type": trans, "timestamp": time.time(),
+               "page": data[0], "payload": bytes(data[:8]).hex()}
+        # Bound discovery state in a busy RF environment. Raw messages are
+        # still published even when no more device entities can be allocated.
+        self.bridge.mqtt.publish(f"{self._prefix(key)}/raw",
+                                 json.dumps(raw), retain=False)
+        with self.lock:
+            if key not in self.devices:
+                if len(self.devices) >= 128:
+                    return
+                self.devices[key] = {
+                    "device_id": number, "device_type": profile,
+                    "transmission_type": trans,
+                    "profile_name": SCAN_PROFILES.get(profile, f"Profile {profile}"),
+                    "values": {}, "last_seen": now, "packets": 0,
+                }
+                LOG.info("Discovered ANT+ device %s: %s", key,
+                         self.devices[key]["profile_name"])
+            info = self.devices[key]
+            info["last_seen"] = now
+            info["packets"] += 1
+            fields["packets"] = info["packets"]
+            new = set(fields) - set(info["values"])
+            info["values"].update({k: (v, now) for k, v in fields.items()})
+            if new:
+                self._discover(key, info, sorted(new))
+            if profile == 17 and not self.primary_trainer:
+                self.primary_trainer = number
+            if profile == 120 and not self.primary_hr:
+                self.primary_hr = number
+        # Never mix pedal power into the existing primary trainer state.
+        if profile == 17 and number == self.primary_trainer:
+            self.bridge.update(power=fields.get("power"),
+                               cadence=fields.get("cadence"),
+                               speed=(fields["speed"] / 3.6 if "speed" in fields else None),
+                               resistance=fields.get("resistance"),
+                               ant_device_id=number, trainer_packet=True)
+        elif profile == 120 and number == self.primary_hr:
+            self.bridge.update(heart_rate=fields.get("heart_rate"),
+                               hr_device_id=number, hr_packet=True)
+
+    def publish_states(self):
+        now = time.monotonic()
+        with self.lock:
+            for key, info in self.devices.items():
+                if now - info["last_seen"] > self.stale:
+                    # No state refresh; HA expire_after marks sleeping devices
+                    # unavailable without falsely claiming the bridge is offline.
+                    continue
+                state = {k: v if (k in ("packets", "manufacturer_id", "model_number",
+                                         "serial_number", "battery") or now - ts <= self.stale)
+                         else None for k, (v, ts) in info["values"].items()}
+                self.bridge.mqtt.publish(f"{self._prefix(key)}/state",
+                                         json.dumps(state), retain=False)
+
+
 class Bridge:
     def __init__(self, options):
         self.o = options
         self.base = self.o["mqtt_base_topic"].rstrip("/")
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self.scan = None
 
         self.last_active = 0.0
         self.last_trainer_packet = None
@@ -196,6 +376,15 @@ class Bridge:
         if self.mqtt_config["ssl"]:
             self.mqtt.tls_set()
         self.mqtt.will_set(f"{self.base}/availability", "offline", retain=True)
+        self.mqtt.on_connect = self.on_mqtt_connect
+
+    def on_mqtt_connect(self, client, userdata, flags, reason_code, properties):
+        if reason_code == 0 and not self.stop.is_set():
+            self.mqtt.publish(f"{self.base}/availability", "online", retain=True)
+            self.publish_discovery()
+            if self.scan is not None:
+                self.scan.republish_discovery()
+            self.publish_state()
 
     def connect(self):
         LOG.info(
@@ -219,7 +408,7 @@ class Bridge:
             "name": "ANT+ Training Telemetry",
             "manufacturer": "ANT+",
             "model": "FE-C + HR Bridge",
-            "sw_version": "0.3.8",
+            "sw_version": "0.3.9",
         }
         availability = [{"topic": f"{self.base}/availability"}]
         entities = {
@@ -337,8 +526,16 @@ class Bridge:
         self.mqtt.publish(f"{self.base}/state", payload, retain=False)
 
     def status_loop(self):
+        heartbeat = 0
         while not self.stop.wait(1):
             self.publish_state()
+            if self.scan is not None:
+                self.scan.publish_states()
+            heartbeat += 1
+            if heartbeat >= 30:
+                heartbeat = 0
+                if self.mqtt.is_connected():
+                    self.mqtt.publish(f"{self.base}/availability", "online", retain=True)
 
     def update(self, power=None, cadence=None, resistance=None, speed=None, heart_rate=None,
                ant_device_id=None, hr_device_id=None, trainer_packet=False,
@@ -442,7 +639,41 @@ class Bridge:
                     )
                     self.stop.wait(1)
 
+    def run_scan(self):
+        from openant.easy.node import Node
+        from openant.easy.channel import Channel
+        from openant.devices import ANTPLUS_NETWORK_KEY
+
+        node = open_ant_node(Node)
+        channel = None
+        try:
+            node.set_network_key(0x00, ANTPLUS_NETWORK_KEY)
+            self.scan = ScanCapture(self)
+            channel = node.new_channel(Channel.Type.UNIDIRECTIONAL_RECEIVE_ONLY, 0, 0)
+            channel.on_broadcast_data = self.scan.on_packet
+            channel.on_burst_data = self.scan.on_packet
+            channel.on_acknowledge_data = self.scan.on_packet
+            channel.set_id(0, 0, 0)
+            channel.set_period(0)
+            channel.set_rf_freq(57)
+            channel.enable_extended_messages(1)
+            channel.open_rx_scan_mode()
+            LOG.info("Continuous receive-only ANT+ capture enabled")
+            self.connect()
+            threading.Thread(target=self.status_loop, name="status-publisher",
+                             daemon=True).start()
+            node.start()
+        finally:
+            try:
+                if channel is not None:
+                    channel.close()
+            finally:
+                stop_ant_node(node)
+
     def run_ant(self):
+        if self.o.get("capture_all", False):
+            self.run_scan()
+            return
         from openant.easy.node import Node
         from openant.devices import ANTPLUS_NETWORK_KEY
         from openant.devices.fitness_equipment import FitnessEquipment

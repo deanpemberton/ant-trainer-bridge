@@ -429,3 +429,62 @@ def test_packet_age_is_zero_while_signal_is_fresh_and_coarse_when_stale(monkeypa
     assert bridge.latest["hr_signal_ok"] is False
     assert bridge.latest["trainer_packet_age"] == 6
     assert bridge.latest["hr_packet_age"] == 6
+
+
+def scan_packet(profile, device_id, page, transmission_type=5):
+    return bytes(list(page) + [0x80, device_id & 255, device_id >> 8,
+                               profile, transmission_type])
+
+
+def test_scan_separates_multiple_power_sources(bridge_module):
+    bridge = make_bridge(bridge_module, ant_device_id=15550, hr_device_id=10234)
+    scan = bridge_module.ScanCapture(bridge)
+    # FE-C 150 W and bicycle power 175 W, then another power meter at 200 W.
+    scan.on_packet(scan_packet(17, 15550, [25, 1, 80, 0, 0, 150, 0, 0]))
+    scan.on_packet(scan_packet(11, 12345, [16, 1, 178, 81, 0, 0, 175, 0]))
+    scan.on_packet(scan_packet(11, 38513, [16, 1, 255, 82, 0, 0, 200, 0]))
+    scan.publish_states()
+    assert bridge.latest["power"] == 150
+    assert scan.devices["11_12345_5"]["values"]["power"][0] == 175
+    assert scan.devices["11_38513_5"]["values"]["power"][0] == 200
+    assert scan.devices["11_12345_5"]["values"]["right_balance"][0] == 50
+    assert "right_balance" not in scan.devices["11_38513_5"]["values"]
+    topics = [topic for topic, _, _ in bridge.mqtt.published]
+    assert "home/trainer/devices/11_12345_5/raw" in topics
+    assert "home/trainer/devices/11_38513_5/state" in topics
+
+
+def test_scan_unknown_and_hr_do_not_overwrite_primary(bridge_module):
+    bridge = make_bridge(bridge_module, ant_device_id=15550, hr_device_id=10234)
+    scan = bridge_module.ScanCapture(bridge)
+    scan.on_packet(scan_packet(120, 10234, [0, 0, 0, 0, 0, 0, 1, 112]))
+    scan.on_packet(scan_packet(120, 2345, [0, 0, 0, 0, 0, 0, 1, 130]))
+    scan.on_packet(scan_packet(40, 42, [1, 0, 0, 0, 0, 0, 0, 0]))
+    scan.on_packet(bytes(8))
+    assert bridge.latest["heart_rate"] == 112
+    assert "40_42_5" in scan.devices
+    assert len(scan.devices) == 3
+    assert any(topic == "home/trainer/devices/40_42_5/raw"
+               for topic, _, _ in bridge.mqtt.published)
+
+
+def test_scan_stale_device_stops_publishing(monkeypatch, bridge_module):
+    clock = {"now": 100.0}
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: clock["now"])
+    bridge = make_bridge(bridge_module)
+    scan = bridge_module.ScanCapture(bridge)
+    scan.on_packet(scan_packet(11, 42, [16, 1, 255, 80, 0, 0, 150, 0]))
+    scan.publish_states()
+    topic = "home/trainer/devices/11_42_5/state"
+    n = sum(t == topic for t, _, _ in bridge.mqtt.published)
+    assert n == 1
+    clock["now"] = 106
+    scan.publish_states()
+    assert sum(t == topic for t, _, _ in bridge.mqtt.published) == n
+
+
+def test_mqtt_reconnect_restores_availability_and_discovery(bridge_module):
+    bridge = make_bridge(bridge_module)
+    bridge.on_mqtt_connect(bridge.mqtt, None, None, 0, None)
+    assert ("home/trainer/availability", "online", True) in bridge.mqtt.published
+    assert any(topic.endswith("/config") for topic, _, _ in bridge.mqtt.published)
