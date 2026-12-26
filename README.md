@@ -162,3 +162,16 @@ It includes live power, HR, cadence, trainer resistance, smoothed power, session
 ## License
 
 MIT
+
+## Optional ANT+ bike power meters
+
+Set the add-on option `power_meter_ids` to two comma-separated ANT+ device
+numbers (for example `1200,3400`). Use one number for a single meter or an
+empty string to disable the additional listeners. Use `0` to discover one
+meter: wake only the meter you want to identify, then look for
+`ANT+ bike power meter found` in the bridge log. Once the first ID is known,
+configure that ID plus `0` and keep the first meter asleep to find the second.
+The wildcard binds to the first matching ANT+ bike power meter it hears.
+
+Home Assistant discovers separate power and cadence sensors for each meter.
+The existing trainer and heart-rate feeds still use their original topics.
