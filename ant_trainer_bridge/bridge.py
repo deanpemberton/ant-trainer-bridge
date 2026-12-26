@@ -450,10 +450,22 @@ class Bridge:
                     )
                     self.stop.wait(1)
 
-    def bind_power_meter(self, meter):
+    def bind_power_meter(self, meter, meters):
         discovered_id = None
         def on_found():
             LOG.info("ANT+ bike power meter found: device_id=%s", meter.device_id)
+            if meter.device_id:
+                for other in meters:
+                    if other is meter:
+                        continue
+                    if other.device_id == 0:
+                        other.device_id = meter.device_id
+                    if other.device_id != meter.device_id:
+                        continue
+                    try:
+                        other.close_channel()
+                    except Exception:
+                        LOG.exception("Error closing duplicate ANT+ meter channel")
 
         def on_data(page, page_name, data):
             nonlocal discovered_id
@@ -510,9 +522,13 @@ class Bridge:
         from openant.devices.power_meter import PowerMeter
 
         meters = []
-        for device_id in power_meter_ids(self.o.get("power_meter_ids", "")):
+        meter_ids = power_meter_ids(self.o.get("power_meter_ids", ""))
+        wildcard_count = meter_ids.count(0)
+        channel_ids = [item for item in meter_ids if item != 0]
+        channel_ids.extend([0] * wildcard_count)
+        for device_id in channel_ids:
             meter = PowerMeter(node, device_id=device_id)
-            self.bind_power_meter(meter)
+            self.bind_power_meter(meter, meters)
             meters.append(meter)
 
         # Root was needed only to claim/detach the USB device. From this point
