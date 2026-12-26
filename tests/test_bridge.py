@@ -441,8 +441,8 @@ def test_bike_power_meters_keep_separate_topics(bridge_module, monkeypatch):
                             (topic, json.loads(payload), retain)))
     pedals = SimpleNamespace(device_id=1200)
     crank = SimpleNamespace(device_id=3400)
-    bridge.bind_power_meter(pedals)
-    bridge.bind_power_meter(crank)
+    bridge.bind_power_meter(pedals, [pedals, crank])
+    bridge.bind_power_meter(crank, [pedals, crank])
     pedals.on_device_data(16, "standard_power",
                           SimpleNamespace(instantaneous_power=222, cadence=91))
     crank.on_device_data(18, "standard_torque",
@@ -452,3 +452,37 @@ def test_bike_power_meters_keep_separate_topics(bridge_module, monkeypatch):
         ("home/trainer/power_meter/3400", {"power": 218, "cadence": None}, False),
     ]
     assert len([item for item in messages if item[2]]) == 4
+
+
+
+def test_duplicate_wildcard_meters_are_closed_after_first_discovery(bridge_module, monkeypatch):
+    from types import SimpleNamespace
+
+    bridge = make_bridge(bridge_module)
+    messages = []
+    monkeypatch.setattr(bridge.mqtt, "publish",
+                        lambda topic, payload, retain: messages.append(topic))
+    pedals = SimpleNamespace(device_id=57670, close_channel=lambda: None)
+    crank = SimpleNamespace(device_id=0, close_channel=lambda: None)
+    bridge.bind_power_meter(pedals, [pedals, crank])
+    bridge.bind_power_meter(crank, [pedals, crank])
+    crank.on_found()
+    pedals.on_found()
+    assert crank.device_id == 57670
+
+
+def test_duplicate_wildcard_discovery_closes_the_other_channel(bridge_module, monkeypatch):
+    from types import SimpleNamespace
+
+    bridge = make_bridge(bridge_module)
+    pedals_closed = []
+    crank_closed = []
+    pedals = SimpleNamespace(device_id=57670, close_channel=lambda: pedals_closed.append(True))
+    crank = SimpleNamespace(device_id=0, close_channel=lambda: crank_closed.append(True))
+    meters = [pedals, crank]
+    bridge.bind_power_meter(pedals, meters)
+    bridge.bind_power_meter(crank, meters)
+    crank.device_id = 57670
+    crank.on_found()
+    assert pedals_closed == [True]
+    assert crank_closed == []
