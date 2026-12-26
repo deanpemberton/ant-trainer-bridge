@@ -429,3 +429,26 @@ def test_packet_age_is_zero_while_signal_is_fresh_and_coarse_when_stale(monkeypa
     assert bridge.latest["hr_signal_ok"] is False
     assert bridge.latest["trainer_packet_age"] == 6
     assert bridge.latest["hr_packet_age"] == 6
+
+
+def test_bike_power_meters_keep_separate_topics(bridge_module, monkeypatch):
+    from types import SimpleNamespace
+
+    bridge = make_bridge(bridge_module)
+    messages = []
+    monkeypatch.setattr(bridge.mqtt, "publish",
+                        lambda topic, payload, retain: messages.append(
+                            (topic, json.loads(payload), retain)))
+    pedals = SimpleNamespace(device_id=1200)
+    crank = SimpleNamespace(device_id=3400)
+    bridge.bind_power_meter(pedals)
+    bridge.bind_power_meter(crank)
+    pedals.on_device_data(16, "standard_power",
+                          SimpleNamespace(instantaneous_power=222, cadence=91))
+    crank.on_device_data(18, "standard_torque",
+                         SimpleNamespace(average_power=218, cadence=255))
+    assert [item for item in messages if not item[2]] == [
+        ("home/trainer/power_meter/1200", {"power": 222, "cadence": 91}, False),
+        ("home/trainer/power_meter/3400", {"power": 218, "cadence": None}, False),
+    ]
+    assert len([item for item in messages if item[2]]) == 4

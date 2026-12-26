@@ -87,6 +87,7 @@ def load_options():
         "mqtt_base_topic": "home/trainer",
         "ant_device_id": 0,
         "hr_device_id": 0,
+        "power_meter_ids": "",
         "active_power_threshold": 20,
         "active_timeout_seconds": 15,
         "packet_stale_seconds": 5,
@@ -94,6 +95,13 @@ def load_options():
     if OPTIONS_PATH.exists():
         defaults.update(json.loads(OPTIONS_PATH.read_text()))
     return defaults
+
+
+def power_meter_ids(value):
+    ids = [int(item.strip()) for item in value.split(",") if item.strip()]
+    if len(ids) > 2 or len(set(ids)) != len(ids) or any(not 0 <= item <= 65535 for item in ids):
+        raise ValueError("Set up to two distinct ANT+ power meter IDs (0 discovers one meter)")
+    return ids
 
 
 def supervisor_mqtt_service():
@@ -219,7 +227,7 @@ class Bridge:
             "name": "ANT+ Training Telemetry",
             "manufacturer": "ANT+",
             "model": "FE-C + HR Bridge",
-            "sw_version": "0.3.8",
+            "sw_version": "0.3.9",
         }
         availability = [{"topic": f"{self.base}/availability"}]
         entities = {
@@ -442,6 +450,47 @@ class Bridge:
                     )
                     self.stop.wait(1)
 
+    def bind_power_meter(self, meter):
+        discovered_id = None
+        def on_found():
+            LOG.info("ANT+ bike power meter found: device_id=%s", meter.device_id)
+
+        def on_data(page, page_name, data):
+            nonlocal discovered_id
+            if not meter.device_id or page_name not in ("standard_power", "standard_torque"):
+                return
+            base = f"{self.base}/power_meter/{meter.device_id}"
+            if discovered_id != meter.device_id:
+                for key, unit in (("power", "W"), ("cadence", "rpm")):
+                    uid = f"ant_bike_power_{meter.device_id}_{key}"
+                    self.mqtt.publish(f"homeassistant/sensor/{uid}/config", json.dumps({
+                        "unique_id": uid,
+                        "name": key.title(),
+                        "state_topic": base,
+                        "availability_topic": f"{self.base}/availability",
+                        "expire_after": 10,
+                        "unit_of_measurement": unit,
+                        "state_class": "measurement",
+                        "value_template": "{{ value_json." + key + " }}",
+                        "device": {
+                            "identifiers": [f"ant_bike_power_{meter.device_id}"],
+                            "name": f"ANT+ Power Meter {meter.device_id}",
+                        },
+                    }), retain=True)
+                discovered_id = meter.device_id
+            if page_name == "standard_power":
+                power = data.instantaneous_power
+            else:
+                power = data.average_power
+            cadence = data.cadence
+            self.mqtt.publish(base, json.dumps({
+                "power": power if 0 <= power < 65535 else None,
+                "cadence": cadence if 0 <= cadence < 255 else None,
+            }), retain=False)
+
+        meter.on_found = on_found
+        meter.on_device_data = on_data
+
     def run_ant(self):
         from openant.easy.node import Node
         from openant.devices import ANTPLUS_NETWORK_KEY
@@ -457,6 +506,14 @@ class Bridge:
         node.set_network_key(0x00, ANTPLUS_NETWORK_KEY)
         trainer = FitnessEquipment(node, device_id=int(self.o["ant_device_id"]))
         hr = HeartRate(node, device_id=int(self.o["hr_device_id"]))
+
+        from openant.devices.power_meter import PowerMeter
+
+        meters = []
+        for device_id in power_meter_ids(self.o.get("power_meter_ids", "")):
+            meter = PowerMeter(node, device_id=device_id)
+            self.bind_power_meter(meter)
+            meters.append(meter)
 
         # Root was needed only to claim/detach the USB device. From this point
         # onward the process is permanently unprivileged.
@@ -508,7 +565,7 @@ class Bridge:
         try:
             node.start()
         finally:
-            for device in (trainer, hr):
+            for device in (trainer, hr, *meters):
                 try:
                     device.close_channel()
                 except Exception:
