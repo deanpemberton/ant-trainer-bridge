@@ -227,7 +227,7 @@ class Bridge:
             "name": "ANT+ Training Telemetry",
             "manufacturer": "ANT+",
             "model": "FE-C + HR Bridge",
-            "sw_version": "0.3.9",
+            "sw_version": "0.3.10",
         }
         availability = [{"topic": f"{self.base}/availability"}]
         entities = {
